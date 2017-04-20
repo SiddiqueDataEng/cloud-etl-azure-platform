@@ -1,0 +1,311 @@
+{
+    "name": "CustomerDataLoad",
+    "properties": {
+        "description": "Load customer data from on-premises to cloud data lake",
+        "activities": [
+            {
+                "name": "ExtractCustomerData",
+                "type": "Copy",
+                "dependsOn": [],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 3,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "source": {
+                        "type": "SqlServerSource",
+                        "sqlReaderQuery": "SELECT \n    CustomerID,\n    CustomerName,\n    Email,\n    Phone,\n    Address,\n    City,\n    State,\n    ZipCode,\n    Country,\n    RegistrationDate,\n    LastModified,\n    IsActive\nFROM dbo.Customers\nWHERE LastModified >= '@{pipeline().parameters.watermark_datetime}'\nOR '@{pipeline().parameters.full_load}' = 'true'",
+                        "queryTimeout": "02:00:00",
+                        "partitionOption": "None"
+                    },
+                    "sink": {
+                        "type": "DelimitedTextSink",
+                        "storeSettings": {
+                            "type": "AzureBlobFSWriteSettings",
+                            "copyBehavior": "FlattenHierarchy"
+                        },
+                        "formatSettings": {
+                            "type": "DelimitedTextWriteSettings",
+                            "quoteAllText": true,
+                            "fileExtension": ".csv"
+                        }
+                    },
+                    "enableStaging": false,
+                    "translator": {
+                        "type": "TabularTranslator",
+                        "typeConversion": true,
+                        "typeConversionSettings": {
+                            "allowDataTruncation": true,
+                            "treatBooleanAsNumber": false
+                        }
+                    }
+                },
+                "inputs": [
+                    {
+                        "referenceName": "OnPremisesSqlServer",
+                        "type": "DatasetReference"
+                    }
+                ],
+                "outputs": [
+                    {
+                        "referenceName": "BronzeCustomerData",
+                        "type": "DatasetReference",
+                        "parameters": {
+                            "filename": "@concat('customers_', formatDateTime(utcnow(), 'yyyyMMdd_HHmmss'), '.csv')"
+                        }
+                    }
+                ]
+            },
+            {
+                "name": "TransformCustomerData",
+                "type": "ExecuteDataFlow",
+                "dependsOn": [
+                    {
+                        "activity": "ExtractCustomerData",
+                        "dependencyConditions": [
+                            "Succeeded"
+                        ]
+                    }
+                ],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 0,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "dataflow": {
+                        "referenceName": "CustomerDataTransformation",
+                        "type": "DataFlowReference",
+                        "parameters": {
+                            "input_filename": "@activity('ExtractCustomerData').output.filesWritten[0].fileName"
+                        }
+                    },
+                    "compute": {
+                        "coreCount": 8,
+                        "computeType": "General"
+                    },
+                    "traceLevel": "Fine"
+                }
+            },
+            {
+                "name": "LoadToSynapse",
+                "type": "Copy",
+                "dependsOn": [
+                    {
+                        "activity": "TransformCustomerData",
+                        "dependencyConditions": [
+                            "Succeeded"
+                        ]
+                    }
+                ],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 3,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "source": {
+                        "type": "DelimitedTextSource",
+                        "storeSettings": {
+                            "type": "AzureBlobFSReadSettings",
+                            "recursive": true,
+                            "enablePartitionDiscovery": false
+                        },
+                        "formatSettings": {
+                            "type": "DelimitedTextReadSettings"
+                        }
+                    },
+                    "sink": {
+                        "type": "SqlDWSink",
+                        "preCopyScript": "IF OBJECT_ID('dbo.DimCustomer_Staging') IS NOT NULL DROP TABLE dbo.DimCustomer_Staging",
+                        "allowPolyBase": true,
+                        "polyBaseSettings": {
+                            "rejectType": "percentage",
+                            "rejectValue": 10,
+                            "rejectSampleValue": 100,
+                            "useTypeDefault": true
+                        },
+                        "tableOption": "autoCreate",
+                        "disableMetricsCollection": false
+                    },
+                    "enableStaging": true,
+                    "stagingSettings": {
+                        "linkedServiceName": {
+                            "referenceName": "DataLakeStorage",
+                            "type": "LinkedServiceReference"
+                        },
+                        "path": "staging"
+                    }
+                },
+                "inputs": [
+                    {
+                        "referenceName": "SilverCustomerData",
+                        "type": "DatasetReference"
+                    }
+                ],
+                "outputs": [
+                    {
+                        "referenceName": "SynapseCustomerStaging",
+                        "type": "DatasetReference"
+                    }
+                ]
+            },
+            {
+                "name": "MergeCustomerDimension",
+                "type": "SqlServerStoredProcedure",
+                "dependsOn": [
+                    {
+                        "activity": "LoadToSynapse",
+                        "dependencyConditions": [
+                            "Succeeded"
+                        ]
+                    }
+                ],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 0,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "storedProcedureName": "[dbo].[sp_MergeCustomerDimension]",
+                    "storedProcedureParameters": {
+                        "LoadDate": {
+                            "value": "@utcnow()",
+                            "type": "DateTime"
+                        },
+                        "ProcessedBy": {
+                            "value": "@pipeline().RunId",
+                            "type": "String"
+                        }
+                    }
+                },
+                "linkedServiceName": {
+                    "referenceName": "SynapseAnalytics",
+                    "type": "LinkedServiceReference"
+                }
+            },
+            {
+                "name": "UpdateWatermark",
+                "type": "SqlServerStoredProcedure",
+                "dependsOn": [
+                    {
+                        "activity": "MergeCustomerDimension",
+                        "dependencyConditions": [
+                            "Succeeded"
+                        ]
+                    }
+                ],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 0,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "storedProcedureName": "[dbo].[sp_UpdateWatermark]",
+                    "storedProcedureParameters": {
+                        "TableName": {
+                            "value": "Customers",
+                            "type": "String"
+                        },
+                        "WatermarkValue": {
+                            "value": "@utcnow()",
+                            "type": "DateTime"
+                        }
+                    }
+                },
+                "linkedServiceName": {
+                    "referenceName": "OnPremisesSqlServer",
+                    "type": "LinkedServiceReference"
+                }
+            },
+            {
+                "name": "LogPipelineExecution",
+                "type": "SqlServerStoredProcedure",
+                "dependsOn": [
+                    {
+                        "activity": "UpdateWatermark",
+                        "dependencyConditions": [
+                            "Succeeded"
+                        ]
+                    }
+                ],
+                "policy": {
+                    "timeout": "0.12:00:00",
+                    "retry": 0,
+                    "retryIntervalInSeconds": 30,
+                    "secureOutput": false,
+                    "secureInput": false
+                },
+                "userProperties": [],
+                "typeProperties": {
+                    "storedProcedureName": "[dbo].[sp_LogPipelineExecution]",
+                    "storedProcedureParameters": {
+                        "PipelineName": {
+                            "value": "@pipeline().Pipeline",
+                            "type": "String"
+                        },
+                        "RunId": {
+                            "value": "@pipeline().RunId",
+                            "type": "String"
+                        },
+                        "Status": {
+                            "value": "Success",
+                            "type": "String"
+                        },
+                        "RowsProcessed": {
+                            "value": "@activity('ExtractCustomerData').output.rowsCopied",
+                            "type": "Int32"
+                        },
+                        "ExecutionTime": {
+                            "value": "@utcnow()",
+                            "type": "DateTime"
+                        }
+                    }
+                },
+                "linkedServiceName": {
+                    "referenceName": "SynapseAnalytics",
+                    "type": "LinkedServiceReference"
+                }
+            }
+        ],
+        "parameters": {
+            "watermark_datetime": {
+                "type": "string",
+                "defaultValue": "1900-01-01"
+            },
+            "full_load": {
+                "type": "string",
+                "defaultValue": "false"
+            }
+        },
+        "variables": {
+            "current_watermark": {
+                "type": "String"
+            }
+        },
+        "folder": {
+            "name": "Data Loading Pipelines"
+        },
+        "annotations": [
+            "customer",
+            "dimension",
+            "scd-type-2"
+        ]
+    }
+}
